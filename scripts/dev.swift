@@ -120,8 +120,8 @@ func buildAndLaunch() async throws {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
-    print("Building and signing AGY Switcher…")
-    try run("/usr/bin/xcodebuild", [
+    let signingIdentity = findSigningIdentity(teamID: "J24Y9W38D8")
+    var buildArguments = [
         "-project", root.appending(path: "AGYSwitcher.xcodeproj").path,
         "-scheme", "AGYSwitcher",
         "-configuration", "Debug",
@@ -129,8 +129,19 @@ func buildAndLaunch() async throws {
         "-derivedDataPath", derivedData.path,
         "CONFIGURATION_BUILD_DIR=\(buildDirectory.path)",
         "OTHER_CODE_SIGN_FLAGS=--timestamp=none",
-        "build",
-    ])
+    ]
+    if signingIdentity == nil {
+        print("Note: No Developer ID Application signing identity for team J24Y9W38D8 found; using ad-hoc signing.")
+        buildArguments += [
+            "CODE_SIGN_IDENTITY=-",
+            "CODE_SIGNING_REQUIRED=NO",
+            "DEVELOPMENT_TEAM=",
+        ]
+    }
+    buildArguments.append("build")
+
+    print("Building and signing AGY Switcher…")
+    try run("/usr/bin/xcodebuild", buildArguments)
 
     // Stage on the same volume so the signed build can replace the app at its stable path.
     let staging = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: launchDirectory, create: true)
@@ -139,10 +150,8 @@ func buildAndLaunch() async throws {
     try run("/usr/bin/ditto", [buildDirectory.appending(path: appName).path, stagedApp.path])
 
     let entitlements = root.appending(path: "Config/AGYSwitcher.entitlements")
-    if let profile = findProvisioningProfile(appIdentifier: "J24Y9W38D8.dev.fastvibe.agy-switch") {
-        guard let identity = findSigningIdentity(teamID: "J24Y9W38D8") else {
-            throw DevelopmentError("Could not find a Developer ID Application signing identity for team J24Y9W38D8.")
-        }
+    if let identity = signingIdentity,
+       let profile = findProvisioningProfile(appIdentifier: "J24Y9W38D8.dev.fastvibe.agy-switch") {
         let embeddedProfile = stagedApp.appending(path: "Contents/embedded.provisionprofile")
         try? files.removeItem(at: embeddedProfile)
         try files.copyItem(at: profile, to: embeddedProfile)
@@ -154,15 +163,16 @@ func buildAndLaunch() async throws {
             stagedApp.path,
         ])
         print("Embedded Developer ID provisioning profile (Data Protection Keychain enabled).")
-    } else {
+    } else if signingIdentity != nil {
         print("Note: No Developer ID provisioning profile found; running without Data Protection Keychain.")
     }
 
-    try run("/usr/bin/codesign", [
-        "--verify", "--deep", "--strict",
-        "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-        stagedApp.path,
-    ])
+    var verifyArguments = ["--verify", "--deep", "--strict"]
+    if signingIdentity != nil {
+        verifyArguments.append("-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+    }
+    verifyArguments.append(stagedApp.path)
+    try run("/usr/bin/codesign", verifyArguments)
     guard let bundleIdentifier = Bundle(url: stagedApp)?.bundleIdentifier else {
         throw DevelopmentError("The signed build has no bundle identifier.")
     }

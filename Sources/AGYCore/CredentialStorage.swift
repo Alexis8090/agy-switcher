@@ -74,10 +74,19 @@ struct KeychainCredentialStore: Sendable {
     /// so Antigravity, `agy`, and AGY Switcher share the same keychain partition without password prompts.
     func replaceForGoKeyring(_ data: Data?, account: String) throws {
         precondition(!useDataProtectionKeychain, "go-keyring replacement is only used for legacy login-keychain items.")
+        var needsCLIDelete = false
         try withQuery(account, interaction: .disallowed) { request in
             let deleteStatus = SecItemDelete(request as CFDictionary)
-            if deleteStatus != errSecItemNotFound && deleteStatus != errSecInteractionNotAllowed {
+            if deleteStatus == errSecInteractionNotAllowed || deleteStatus == errSecInvalidOwnerEdit {
+                needsCLIDelete = true
+            } else if deleteStatus != errSecItemNotFound {
                 try check(deleteStatus)
+            }
+        }
+        if needsCLIDelete {
+            let deleteStatus = try deleteViaSecurityCLI(account)
+            if data == nil && deleteStatus != 0 && deleteStatus != 44 {
+                throw AGYError.keychain(deleteStatus)
             }
         }
         guard let data else { return }
@@ -96,6 +105,17 @@ struct KeychainCredentialStore: Sendable {
         guard process.terminationStatus == 0 else {
             throw AGYError.keychain(process.terminationStatus)
         }
+    }
+
+    private func deleteViaSecurityCLI(_ account: String) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["delete-generic-password", "-s", service, "-a", account]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
     }
 
     private func readViaSecurityCLI(_ account: String) throws -> Data? {
