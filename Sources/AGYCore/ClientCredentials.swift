@@ -3,8 +3,37 @@ import Foundation
 struct ClientCredentials: Sendable {
     struct Target: Sendable {
         let keychainEncoding: Bool
+        let unified: Bool
         let read: @Sendable (KeychainInteraction) throws -> Data?
         let write: @Sendable (Data?) throws -> Void
+
+        init(
+            keychainEncoding: Bool,
+            unified: Bool = false,
+            read: @escaping @Sendable (KeychainInteraction) throws -> Data?,
+            write: @escaping @Sendable (Data?) throws -> Void
+        ) {
+            self.keychainEncoding = keychainEncoding
+            self.unified = unified
+            self.read = read
+            self.write = write
+        }
+    }
+
+    private struct UnifiedCredential: Encodable {
+        let token: AntigravityCredential.Token
+        let authMethod: String
+        let unified: Bool
+        let idTokenEmail: String?
+        let idToken: String?
+
+        enum CodingKeys: String, CodingKey {
+            case token
+            case authMethod = "auth_method"
+            case unified
+            case idTokenEmail = "id_token_email"
+            case idToken = "id_token"
+        }
     }
 
     private static let keychainPrefix = Data("go-keyring-base64:".utf8)
@@ -12,22 +41,37 @@ struct ClientCredentials: Sendable {
 
     init(home: URL = .homeDirectory) {
         let keychain = KeychainCredentialStore(service: "gemini")
-        self.init(home: home, sharedKeychain: Target(
-            keychainEncoding: true,
-            read: { try keychain.readForGoKeyring("antigravity", interaction: $0) },
-            write: { try keychain.replaceForGoKeyring($0, account: "antigravity") }
-        ))
+        self.init(
+            home: home,
+            sharedKeychain: Self.goKeyringTarget(keychain, account: "antigravity"),
+            unifiedKeychain: Self.goKeyringTarget(keychain, account: "antigravity-unified", unified: true)
+        )
     }
 
-    init(home: URL, sharedKeychain: Target) {
+    init(home: URL, sharedKeychain: Target, unifiedKeychain: Target? = nil) {
         let gemini = home.appendingPathComponent(".gemini", isDirectory: true)
         let desktop = SecretFile(url: gemini.appendingPathComponent("jetski-standalone-oauth-token"))
         let cli = SecretFile(url: gemini.appendingPathComponent("antigravity-cli/antigravity-oauth-token"))
-        targets = [
-            sharedKeychain,
+        var allTargets = [sharedKeychain]
+        if let unifiedKeychain {
+            allTargets.append(unifiedKeychain)
+        }
+        allTargets.append(contentsOf: [
             Target(keychainEncoding: false, read: { _ in try desktop.read() }, write: desktop.write),
             Target(keychainEncoding: false, read: { _ in try cli.read() }, write: cli.write),
-        ]
+        ])
+        targets = allTargets
+    }
+
+    private static func goKeyringTarget(
+        _ keychain: KeychainCredentialStore, account: String, unified: Bool = false
+    ) -> Target {
+        Target(
+            keychainEncoding: true,
+            unified: unified,
+            read: { try keychain.readForGoKeyring(account, interaction: $0) },
+            write: { try keychain.replaceForGoKeyring($0, account: account) }
+        )
     }
 
     init(targets: [Target]) {
@@ -91,8 +135,10 @@ struct ClientCredentials: Sendable {
         }
 
         let json = try JSONEncoder().encode(credential)
+        let unifiedJSON = targets.contains(where: \.unified) ? try Self.encodeUnified(credential) : nil
         let updates = targets.map { target in
-            target.keychainEncoding ? Self.keychainPrefix + json.base64EncodedData() : json
+            let payload = (target.unified ? unifiedJSON : nil) ?? json
+            return target.keychainEncoding ? Self.keychainPrefix + payload.base64EncodedData() : payload
         }
         // Validate local files before touching the shared keychain so unsupported credentials fail early.
         var previous = [PreviousValue](repeating: .known(nil), count: targets.count)
@@ -150,6 +196,16 @@ struct ClientCredentials: Sendable {
             if recoveryFailed { throw AGYError.switchRecoveryFailed }
             throw error
         }
+    }
+
+    private static func encodeUnified(_ credential: AntigravityCredential) throws -> Data {
+        try JSONEncoder().encode(UnifiedCredential(
+            token: credential.token,
+            authMethod: credential.authMethod,
+            unified: true,
+            idTokenEmail: credential.email,
+            idToken: credential.idToken
+        ))
     }
 
     static func decode(_ data: Data) throws -> AntigravityCredential {

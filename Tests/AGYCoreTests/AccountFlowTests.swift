@@ -528,6 +528,36 @@ struct ClientCredentialTests {
         #expect(try system.read().map(ClientCredentials.decode)?.token.refreshToken == "refresh-new")
     }
 
+    @Test func installationWritesUnifiedKeychainEnvelopeAndDetectsUnifiedMismatch() throws {
+        let shared = Cell()
+        let unified = Cell()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+
+        let clients = ClientCredentials(
+            home: root,
+            sharedKeychain: shared.target(keychain: true),
+            unifiedKeychain: unified.target(keychain: true, unified: true)
+        )
+        let credential = makeCredential("alex", subject: "alex-sub", email: "alex@example.com")
+        try clients.install(credential)
+
+        let rawUnified = try #require(unified.read())
+        let prefix = Data("go-keyring-base64:".utf8)
+        #expect(rawUnified.starts(with: prefix))
+        let decodedJSON = try #require(Data(base64Encoded: Data(rawUnified.dropFirst(prefix.count))))
+        let object = try #require(try JSONSerialization.jsonObject(with: decodedJSON) as? [String: Any])
+        #expect(object["unified"] as? Bool == true)
+        #expect(object["id_token_email"] as? String == "alex@example.com")
+        #expect(try ClientCredentials.decode(rawUnified) == credential)
+        #expect(try clients.activeAccount(knownSubjects: ["alex-sub"], matchToken: { _ in nil }) == .managed("alex-sub"))
+
+        let staleUnifiedPayload = Data(#"{"token":{"access_token":"old-a","refresh_token":"old-r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"old@example.com"}"#.utf8)
+        unified.write(prefix + staleUnifiedPayload.base64EncodedData())
+        #expect(try clients.activeAccount(knownSubjects: ["alex-sub"], matchToken: { _ in nil }) == .inconsistent)
+    }
+
     @Test func installationReadsSharedKeychainAtMostOnceAndSkipsItForUnsupportedLocalCredentials() throws {
         let system = Cell()
         let desktop = Cell()
@@ -639,8 +669,8 @@ private final class Cell: Sendable {
     func read() -> Data? { value.withLock { $0 } }
     func write(_ data: Data?) { value.withLock { $0 = data } }
 
-    func target(keychain: Bool = false) -> ClientCredentials.Target {
-        .init(keychainEncoding: keychain, read: { _ in self.read() }, write: write)
+    func target(keychain: Bool = false, unified: Bool = false) -> ClientCredentials.Target {
+        .init(keychainEncoding: keychain, unified: unified, read: { _ in self.read() }, write: write)
     }
 }
 
@@ -686,9 +716,10 @@ private final class Fixture: Sendable {
     func cleanUp() { try? FileManager.default.removeItem(at: root) }
 }
 
-private func makeCredential(_ id: String, subject: String? = nil) -> AntigravityCredential {
-    let idToken = subject.map {
-        let claims = Data("{\"sub\":\"\($0)\"}".utf8).base64EncodedString()
+private func makeCredential(_ id: String, subject: String? = nil, email: String? = nil) -> AntigravityCredential {
+    let idToken = subject.map { sub in
+        let claimsJSON = email.map { "{\"sub\":\"\(sub)\",\"email\":\"\($0)\"}" } ?? "{\"sub\":\"\(sub)\"}"
+        let claims = Data(claimsJSON.utf8).base64EncodedString()
         return "header.\(claims).signature"
     }
     return .init(token: .init(accessToken: "access-" + id, refreshToken: "refresh-" + id,

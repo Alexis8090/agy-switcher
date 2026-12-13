@@ -132,16 +132,24 @@ struct AntigravityCredential: Codable, Equatable, Sendable {
         case idToken = "id_token"
     }
 
-    // A hint for matching locally stored credentials after another client rotates its token.
-    var subject: String? {
+    private var idTokenClaims: (sub: String?, email: String?)? {
         guard let part = idToken?.split(separator: ".").dropFirst().first else { return nil }
         var encoded = part.replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         encoded += String(repeating: "=", count: (4 - encoded.count % 4) % 4)
         guard let data = Data(base64Encoded: encoded) else { return nil }
-        struct Claims: Decodable { let sub: String }
-        return try? JSONDecoder().decode(Claims.self, from: data).sub
+        struct Claims: Decodable {
+            let sub: String?
+            let email: String?
+        }
+        guard let claims = try? JSONDecoder().decode(Claims.self, from: data) else { return nil }
+        return (claims.sub, claims.email)
     }
+
+    // A hint for matching locally stored credentials after another client rotates its token.
+    var subject: String? { idTokenClaims?.sub }
+
+    var email: String? { idTokenClaims?.email }
 
     func matches(_ other: Self) -> Bool {
         if let subject, let otherSubject = other.subject {
